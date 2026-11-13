@@ -357,6 +357,8 @@ With the 1top app running on the same computer, the cockpit reads 1top's local r
 | ⭐ **Weekly** | Weekly limit usage, reset time and per-day budget (Ultra) |
 | 🎫 **Free reset** | You hold a free limit reset from claude.ai that you haven't used (see the [FAQ](#faq)) |
 
+The **5H** / **7D** rows poll Claude's usage endpoint every 10 seconds (the installer sets `statusLine.refreshInterval` so the statusline re-runs while idle), so usage from your other sessions shows up without chatting. It uses your local Claude Code login and runs in the background, never delaying the render. Set `AWESOME_STATUSLINE_USAGE_API=off` to disable it, or `AWESOME_STATUSLINE_USAGE_INTERVAL=<seconds>` to change the interval. macOS / Linux only.
+
 The no-emoji and simple-text styles use text labels such as `Context`, `Usage 5H` and `time` in place of the icons. Colors follow the [Catppuccin](https://catppuccin.com/) palette, and every glyph is a standard emoji or Unicode block — no Nerd Font needed.
 
 ---

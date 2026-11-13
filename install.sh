@@ -413,7 +413,8 @@ install_mods() {
 # identically on every platform. On Windows a bare `.sh` path is opened through
 # its file association (`bash --login -i ...`), which spawns visible terminal
 # windows and breaks stdin/stdout — calling bash explicitly avoids that.
-STATUSLINE_JSON="$(jq -n --arg c "bash ~/.claude/awesome-statusline.sh $MODE" '{type:"command",command:$c}')"
+# refreshInterval re-runs the statusline every 10s so usage stays live while idle.
+STATUSLINE_JSON="$(jq -n --arg c "bash ~/.claude/awesome-statusline.sh $MODE" '{type:"command",command:$c,refreshInterval:10}')"
 if [ "$DISPLAY_MODE" = "mods" ]; then
   install_mods
 elif [ -f "$SETTINGS" ]; then

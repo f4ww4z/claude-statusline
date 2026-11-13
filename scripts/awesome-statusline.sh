@@ -12,6 +12,12 @@
 #   <size>-simple                                text-only layout (no bars, no emoji)
 #   simple = small-simple, oneline = xsmall-simple   (aliases)
 #
+# Usage sources (macOS/Linux): the usage API polled in the background (default every
+# 10s, AWESOME_STATUSLINE_USAGE_INTERVAL; AWESOME_STATUSLINE_USAGE_API=off disables;
+# AWESOME_STATUSLINE_USAGE_MAXAGE = how long a poll stays authoritative, default 60s),
+# then the statusline JSON's rate_limits, then the last rate_limits seen. Details at
+# "usage / rate-limit sources" below.
+#
 # Usage limits follow the official statusline JSON: every window (five_hour,
 # seven_day) is optional on its own. The Ultra plan has no 5-hour limit, so a
 # payload with only seven_day gets a weekly layout with a per-day budget;
@@ -72,23 +78,98 @@ NARROW=""
 
 input=$(cat)
 
-# ---------------------------------------------------------------- rate-limit cache
-# Claude Code only sends rate_limits after a session's first API response, so a
-# fresh session would show "loading..". Remember the last rate_limits seen and
-# reuse them until the session reports its own; a window whose resets_at has
-# passed shows 0% (it has reset). Sessions on an API key / cloud provider never use it.
-RL_CACHE="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/.awesome-statusline-rl.json"
+# ---------------------------------------------------------------- usage / rate-limit sources
+# Three sources feed rate_limits, freshest first:
+#   1. the usage API (macOS/Linux, Claude.ai login): a detached background job polls
+#      Claude's usage endpoint every AWESOME_STATUSLINE_USAGE_INTERVAL seconds (default 10)
+#      into <config>/.awesome-statusline-usage.json; while that file is under
+#      AWESOME_STATUSLINE_USAGE_MAXAGE seconds old (default 60) it wins, so usage burned
+#      in other sessions shows without chatting here. The render never waits for it.
+#      AWESOME_STATUSLINE_USAGE_API=off disables it.
+#   2. the rate_limits in this session's stdin JSON.
+#   3. the last rate_limits seen (<config>/.awesome-statusline-rl.json), reused until
+#      a session reports its own: Claude Code only sends rate_limits after a session's
+#      first API response, so a fresh session would show "loading..".
+# A window whose resets_at has passed shows 0% (it has reset). Sessions on an API key /
+# cloud provider use none of the cached or polled sources.
+CFG="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
+RL_CACHE="$CFG/.awesome-statusline-rl.json"
+USAGE_FILE="$CFG/.awesome-statusline-usage.json"
+USAGE_LOCK="$CFG/.awesome-statusline-usage.lock"
+USAGE_BACKOFF="$CFG/.awesome-statusline-usage.backoff"
+
+# Background job: fetch + normalise the usage endpoint into USAGE_FILE.
+# The token goes to curl through stdin (-H @-), never through argv.
+usage_fetch() {
+    trap 'rmdir "$USAGE_LOCK" 2>/dev/null' EXIT
+    local t tok url body out
+    t=$(date +%s)
+    tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$CFG/.credentials.json" 2>/dev/null)
+    if [[ -z "$tok" ]] && command -v security >/dev/null 2>&1; then
+        tok=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null \
+              | jq -r '.claudeAiOauth.accessToken // empty' 2>/dev/null)
+    fi
+    if [[ -z "$tok" ]]; then printf '%s' "$((t + 60))" > "$USAGE_BACKOFF"; return; fi
+    url="${AWESOME_STATUSLINE_USAGE_URL:-https://api.anthropic.com/api/oauth/usage}"
+    body=$(printf 'Authorization: Bearer %s\nanthropic-beta: oauth-2025-04-20\n' "$tok" \
+           | curl -sS -m 5 -f -H @- "$url" 2>/dev/null)
+    tok=""
+    out=$(printf '%s' "$body" | jq -c --argjson now "$t" '
+        def win: if type == "object" then
+            {used_percentage: (.utilization // .used_percentage),
+             resets_at: (.resets_at | if type == "string"
+                 then (sub("\\.[0-9]+";"") | sub("\\+00:00$";"Z") | fromdateiso8601? // null)
+                 elif type == "number" then . else null end)}
+            | with_entries(select(.value != null))
+            else empty end;
+        if type == "object" and ((.five_hour | type) == "object" or (.seven_day | type) == "object") then
+            {fetched_at: $now,
+             rate_limits: ({five_hour: (.five_hour | win), seven_day: (.seven_day | win)})}
+        else empty end' 2>/dev/null)
+    if [[ -z "$out" ]]; then printf '%s' "$((t + 60))" > "$USAGE_BACKOFF"; return; fi
+    printf '%s' "$out" > "$USAGE_FILE.$$" && mv -f "$USAGE_FILE.$$" "$USAGE_FILE"
+    rm -f "$USAGE_BACKOFF"
+}
+
 if command -v jq >/dev/null 2>&1; then
-    rl_now=$(printf '%s' "$input" | jq -c '.rate_limits | select(type == "object" and length > 0)' 2>/dev/null)
-    if [[ -n "$rl_now" ]]; then
-        if [[ "$rl_now" != "$(cat "$RL_CACHE" 2>/dev/null)" ]]; then
-            printf '%s' "$rl_now" > "$RL_CACHE.$$" 2>/dev/null && mv -f "$RL_CACHE.$$" "$RL_CACHE" 2>/dev/null
+    now_ts=$(date +%s)
+    rl_guard="${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}${CLAUDE_CODE_USE_FOUNDRY:-}"
+    rl_src=""; rl_sub=false
+    if [[ "${AWESOME_STATUSLINE_USAGE_API:-}" != off && -z "$rl_guard" ]] && command -v curl >/dev/null 2>&1; then
+        u_int="${AWESOME_STATUSLINE_USAGE_INTERVAL:-10}";  [[ "$u_int" =~ ^[0-9]+$ ]] || u_int=10
+        u_max="${AWESOME_STATUSLINE_USAGE_MAXAGE:-60}";    [[ "$u_max" =~ ^[0-9]+$ ]] || u_max=60
+        u_at=""
+        [[ -f "$USAGE_FILE" ]] && u_at=$(sed -n 's/.*"fetched_at": *\([0-9][0-9]*\).*/\1/p' "$USAGE_FILE" 2>/dev/null | head -n 1)
+        u_at=${u_at:-0}
+        if (( now_ts - u_at >= u_int )); then
+            u_bo=$(cat "$USAGE_BACKOFF" 2>/dev/null); u_bo=${u_bo//[!0-9]/}
+            if (( now_ts >= ${u_bo:-0} )); then
+                u_go=""
+                if mkdir "$USAGE_LOCK" 2>/dev/null; then u_go=1
+                else
+                    u_lt=$(stat -c %Y "$USAGE_LOCK" 2>/dev/null || stat -f %m "$USAGE_LOCK" 2>/dev/null)
+                    if [[ "$u_lt" =~ ^[0-9]+$ ]] && (( now_ts - u_lt > 30 )); then
+                        rmdir "$USAGE_LOCK" 2>/dev/null && mkdir "$USAGE_LOCK" 2>/dev/null && u_go=1
+                    fi
+                fi
+                if [[ -n "$u_go" ]]; then
+                    ( usage_fetch ) </dev/null >/dev/null 2>&1 &
+                    disown 2>/dev/null
+                fi
+            fi
         fi
-    elif [[ -f "$RL_CACHE" && -z "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}${CLAUDE_CODE_USE_FOUNDRY:-}" ]]; then
-        merged=$(printf '%s' "$input" | jq -c --slurpfile c "$RL_CACHE" --argjson now "$(date +%s)" '
+        if (( u_at > 0 && now_ts - u_at <= u_max )); then rl_src="$USAGE_FILE"; rl_sub=true; fi
+    fi
+    rl_now=$(printf '%s' "$input" | jq -c '.rate_limits | select(type == "object" and length > 0)' 2>/dev/null)
+    if [[ -n "$rl_now" && "$rl_now" != "$(cat "$RL_CACHE" 2>/dev/null)" ]]; then
+        printf '%s' "$rl_now" > "$RL_CACHE.$$" 2>/dev/null && mv -f "$RL_CACHE.$$" "$RL_CACHE" 2>/dev/null
+    fi
+    if [[ -z "$rl_src" && -z "$rl_now" && -f "$RL_CACHE" && -z "$rl_guard" ]]; then rl_src="$RL_CACHE"; fi
+    if [[ -n "$rl_src" ]]; then
+        merged=$(printf '%s' "$input" | jq -c --slurpfile c "$rl_src" --argjson sub "$rl_sub" --argjson now "$now_ts" '
             def ep: if type == "number" then (if . > 100000000000 then ./1000 else . end)
                     elif type == "string" then (tonumber? // fromdateiso8601? // 0) else 0 end;
-            ($c[0] // {} | if type == "object" then . else {} end
+            ($c[0] // {} | if $sub then .rate_limits else . end | if type == "object" then . else {} end
              | with_entries(if (.value | type) == "object" and .value.resets_at != null and ((.value.resets_at | ep) <= $now)
                              then .value = {used_percentage: 0} else . end)) as $rl
             | if ($rl | length) > 0 then .rate_limits = $rl else . end' 2>/dev/null)
